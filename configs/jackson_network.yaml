@@ -1,0 +1,79 @@
+topology:
+  components:
+    # Node 1: Entry point (M/M/1 queue)
+    - id: node_1
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "20MB"
+
+    # Node 2: Processing stage (M/M/1 queue)
+    - id: node_2
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "20MB"
+
+    # Node 3: Final stage (M/M/1 queue)
+    - id: node_3
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "20MB"
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      # Arrive at Node 1
+      - type: Call
+        component: node_1
+        cpu_ms:
+          kind: Exponential
+          rate: 0.1  # Mean service time = 10ms
+        memory_allocated: "5MB"
+        memory_deallocated: "5MB"
+      
+      # Route to Node 2 (probability 1.0 in this simple network)
+      - type: Call
+        component: node_2
+        cpu_ms:
+          kind: Exponential
+          rate: 0.05  # Mean service time = 20ms
+        memory_allocated: "5MB"
+        memory_deallocated: "5MB"
+      
+      # Route to Node 3 (probability 1.0)
+      - type: Call
+        component: node_3
+        cpu_ms:
+          kind: Exponential
+          rate: 0.0667  # Mean service time = 15ms
+        memory_allocated: "5MB"
+        memory_deallocated: "5MB"
+
+simulator:
+  load:
+    rps: 20.0  # Arrival rate λ = 20 requests/second
+    duration_secs: 120
+    arrival_process: Poisson
+    request_timeout_ms: 5000
+
+  pods:
+    min_pods: 3
+    max_pods: 3
+    initial_pods: 3
+
+  hpa:
+    enabled: false
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 10
+    report_format: [json]
+
+  warm_up_secs: 10
+  end_policy: Drain

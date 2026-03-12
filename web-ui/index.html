@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Network Service Simulator</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <link rel="stylesheet" href="src/styles/main.css">
+</head>
+<body>
+    <div id="app">
+        <header class="header">
+            <div class="header-brand">
+                <svg class="header-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="3"/>
+                    <path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>
+                    <path d="M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/>
+                </svg>
+                <div>
+                    <h1 class="header-title">Network Service Simulator</h1>
+                    <span class="header-subtitle">Topology-aware latency & scaling simulator</span>
+                </div>
+            </div>
+            <div class="header-actions">
+                <a href="https://github.com" target="_blank" class="btn btn-secondary">
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/>
+                    </svg>
+                    GitHub
+                </a>
+            </div>
+        </header>
+
+        <main class="main-content">
+            <div class="container">
+                <div class="grid-layout">
+                    <div class="left-panel">
+                        <section class="panel">
+                            <div class="panel-header">
+                                <h2 class="panel-title">
+                                    <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                                        <polyline points="14 2 14 8 20 8"/>
+                                    </svg>
+                                    YAML Configuration
+                                </h2>
+                                <div class="panel-actions">
+                                    <select id="example-select" class="form-select-sm">
+                                        <option value="">Load Example...</option>
+                                        <option value="simple_api">Simple API</option>
+                                        <option value="microservices">Microservices</option>
+                                        <option value="high_load_db">High Load DB</option>
+                                        <option value="jackson_network">Jackson Network</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="panel-body">
+                                <div class="editor-toolbar">
+                                    <label class="file-upload-btn">
+                                        <svg class="btn-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                            <polyline points="17 8 12 3 7 8"/>
+                                            <line x1="12" y1="3" x2="12" y2="15"/>
+                                        </svg>
+                                        Upload YAML
+                                        <input type="file" id="file-upload" accept=".yaml,.yml" hidden>
+                                    </label>
+                                    <button class="btn btn-sm btn-outline" id="validate-btn">
+                                        <svg class="btn-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                            <polyline points="20 6 9 17 4 12"/>
+                                        </svg>
+                                        Validate
+                                    </button>
+                                    <button class="btn btn-sm btn-outline" id="clear-btn">
+                                        <svg class="btn-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                            <path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                                        </svg>
+                                        Clear
+                                    </button>
+                                </div>
+                                <div class="editor-container">
+                                    <div class="line-numbers" id="line-numbers"></div>
+                                    <textarea id="yaml-editor" class="yaml-editor" spellcheck="false" placeholder="# Enter your YAML configuration here...
+# Or select an example from the dropdown above
+
+topology:
+  components:
+    - id: my_api
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: 512MB
+      runtime_language: Rust
+
+request_flow:
+  root:
+    type: Call
+    component: my_api
+    cpu_ms:
+      kind: Fixed
+      value: 10.0
+
+simulator:
+  load:
+    rps: 100
+    duration_secs: 60"></textarea>
+                                </div>
+                                <div id="validation-result" class="validation-result hidden"></div>
+                            </div>
+                        </section>
+
+                        <section class="panel">
+                            <div class="panel-header">
+                                <h2 class="panel-title">
+                                    <svg class="panel-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <circle cx="12" cy="12" r="10"/>
+                                        <polygon points="10 8 16 12 10 16 10 8"/>
+                                    </svg>
+                                    Simulation Controls
+                                </h2>
+                            </div>
+                            <div class="panel-body">
+                                <div class="control-row">
+                                    <div class="form-group">
+                                        <label class="form-label">Seed (optional)</label>
+                                        <input type="number" id="seed-input" class="form-input-sm" placeholder="Random">
+                                    </div>
+                                    <div class="form-group">
+                                        <label class="form-label">Duration Override (s)</label>
+                                        <input type="number" id="duration-override" class="form-input-sm" placeholder="From config">
+                                    </div>
+                                </div>
+                                <div class="button-row">
+                                    <button class="btn btn-primary btn-lg" id="run-btn">
+                                        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                            <polygon points="5 3 19 12 5 21 5 3"/>
+                                        </svg>
+                                        Run Simulation
+                                    </button>
+                                    <button class="btn btn-danger btn-lg hidden" id="stop-btn">
+                                        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                            <rect x="6" y="6" width="12" height="12"/>
+                                        </svg>
+                                        Stop
+                                    </button>
+                                </div>
+                                <div id="progress-container" class="progress-container hidden">
+                                    <div class="progress-bar">
+                                        <div class="progress-fill" id="progress-fill"></div>
+                                    </div>
+                                    <span class="progress-text" id="progress-text">Running...</span>
+                                </div>
+                            </div>
+                        </section>
+                    </div>
+
+                    <div class="right-panel">
+                        <div id="results-container" class="results-container">
+                            <div class="empty-state">
+                                <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                                    <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+                                    <line x1="12" y1="22.08" x2="12" y2="12"/>
+                                </svg>
+                                <h3>No Results Yet</h3>
+                                <p>Enter a YAML configuration and run a simulation to see results here.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <footer class="footer">
+            <span>Network Service Simulator</span>
+            <span class="footer-separator">|</span>
+            <span>Built with Rust</span>
+        </footer>
+    </div>
+
+    <script src="src/utils/state.js"></script>
+    <script src="src/utils/charts.js"></script>
+    <script src="src/components/topology.js"></script>
+    <script src="src/app.js"></script>
+    <script>
+        window.addEventListener('load', function() {
+            console.log('Page loaded, App initialized:', typeof App !== 'undefined');
+        });
+    </script>
+</body>
+</html>

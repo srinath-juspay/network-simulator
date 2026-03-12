@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>API Test</title>
+</head>
+<body>
+    <h1>API Test</h1>
+    <button onclick="testLoad()">Load Simple API</button>
+    <pre id="result"></pre>
+    <textarea id="editor" rows="20" cols="80"></textarea>
+
+    <script>
+        async function testLoad() {
+            try {
+                const response = await fetch('/api/examples/simple_api.yaml');
+                const text = await response.text();
+                document.getElementById('result').textContent = 'Loaded ' + text.length + ' characters';
+                document.getElementById('editor').value = text;
+            } catch (e) {
+                document.getElementById('result').textContent = 'Error: ' + e.message;
+            }
+        }
+    </script>
+</body>
+</html>

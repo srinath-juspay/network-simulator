@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Debug Load Example</title>
+    <style>
+        body { font-family: monospace; padding: 20px; }
+        #log { background: #f0f0f0; padding: 10px; margin: 10px 0; height: 200px; overflow: auto; }
+        textarea { width: 100%; height: 300px; }
+    </style>
+</head>
+<body>
+    <h1>Debug: Load Example</h1>
+    
+    <button onclick="testLoadDirect()">Test Load Direct (fetch)</button>
+    <button onclick="testLoadApp()">Test Load via App</button>
+    <button onclick="checkEditor()">Check Editor</button>
+    
+    <div id="log"></div>
+    
+    <textarea id="yaml-editor" placeholder="YAML will appear here..."></textarea>
+
+    <script>
+        const API_BASE = '';
+        
+        function log(msg) {
+            const logEl = document.getElementById('log');
+            logEl.innerHTML += new Date().toLocaleTimeString() + ': ' + msg + '<br>';
+            console.log(msg);
+        }
+        
+        async function testLoadDirect() {
+            log('Testing direct fetch...');
+            try {
+                const response = await fetch(`${API_BASE}/api/examples/simple_api.yaml`);
+                log('Response status: ' + response.status);
+                const text = await response.text();
+                log('Loaded text length: ' + text.length);
+                
+                const editor = document.getElementById('yaml-editor');
+                log('Editor element: ' + (editor ? 'found' : 'NOT FOUND'));
+                
+                editor.value = text;
+                log('Value set, editor.value.length = ' + editor.value.length);
+                
+                editor.dispatchEvent(new Event('input'));
+                log('Input event dispatched');
+            } catch (e) {
+                log('ERROR: ' + e.message);
+            }
+        }
+        
+        async function testLoadApp() {
+            log('Testing via App.loadExample...');
+            if (typeof App === 'undefined') {
+                log('ERROR: App is not defined');
+                return;
+            }
+            try {
+                await App.loadExample('simple_api');
+                log('App.loadExample completed');
+                const editor = document.getElementById('yaml-editor');
+                log('Editor value length: ' + editor.value.length);
+            } catch (e) {
+                log('ERROR: ' + e.message);
+            }
+        }
+        
+        function checkEditor() {
+            const editor = document.getElementById('yaml-editor');
+            log('Editor exists: ' + (editor !== null));
+            log('Editor value length: ' + editor.value.length);
+            log('Editor id: ' + editor.id);
+            log('Editor class: ' + editor.className);
+        }
+        
+        log('Page loaded');
+    </script>
+    
+    <script src="src/utils/state.js"></script>
+    <script src="src/utils/charts.js"></script>
+    <script src="src/components/topology.js"></script>
+    <script src="src/app.js"></script>
+    <script>
+        window.addEventListener('load', function() {
+            log('Window loaded, App exists: ' + (typeof App !== 'undefined'));
+        });
+    </script>
+</body>
+</html>

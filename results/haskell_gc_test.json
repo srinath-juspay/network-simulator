@@ -1,0 +1,48 @@
+{
+  "total_requests": 5842,
+  "successful_requests": 5842,
+  "failed_requests": 0,
+  "error_breakdown": {},
+  "latency_percentiles": {
+    "p50": 55.679,
+    "p90": 63.487,
+    "p95": 64.479,
+    "p99": 65.311,
+    "p999": 65.535
+  },
+  "mean_latency_ms": 55.04584810126581,
+  "max_latency_ms": 65.535,
+  "min_latency_ms": 33.184,
+  "min_pods_observed": 0,
+  "max_pods_observed": 0,
+  "mean_pods": 0.0,
+  "scale_up_events": 0,
+  "scale_down_events": 0,
+  "component_metrics": {
+    "redis_cache": {
+      "total_calls": 6544,
+      "mean_latency_ms": 1.2255439538775201,
+      "p99_latency_ms": 10.66764175210837,
+      "error_count": 0
+    },
+    "haskell_lb": {
+      "total_calls": 26179,
+      "mean_latency_ms": 14.984082865802177,
+      "p99_latency_ms": 38.673072082577164,
+      "error_count": 0
+    }
+  },
+  "time_series": [
+    {
+      "timestamp_secs": 45,
+      "rps": 0.02222177387476675,
+      "active_pods": 0,
+      "p50_latency": 64.415,
+      "p90_latency": 64.415,
+      "p99_latency": 64.415,
+      "cpu_utilization_percent": 0.0,
+      "memory_utilization_percent": 0.0
+    }
+  ],
+  "wall_clock_duration_secs": 0.007598625
+}

@@ -1,0 +1,122 @@
+topology:
+  components:
+    - id: burst_lb
+      type: LoadBalancer
+      strategy: LeastConnections
+      targets: [burst_pod_1, burst_pod_2, burst_pod_3]
+
+    - id: burst_pod_1
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "384MB"
+      runtime_language: Rust
+      initial_memory_usage: "40MB"
+
+    - id: burst_pod_2
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "384MB"
+      runtime_language: Rust
+      initial_memory_usage: "40MB"
+
+    - id: burst_pod_3
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "384MB"
+      runtime_language: Rust
+      initial_memory_usage: "40MB"
+
+    - id: fast_cache
+      type: RedisCache
+      connection_pool_size: 100
+      max_queue_depth: 500
+      queue_timeout_ms: 1000
+
+    - id: slow_db
+      type: Database
+      connection_pool_size: 10
+      max_queue_depth: 50
+      queue_timeout_ms: 5000
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: burst_lb
+        cpu_ms:
+          kind: Uniform
+          min: 5.0
+          max: 25.0
+        memory_allocated: "12MB"
+        memory_deallocated: "10MB"
+
+      - type: Conditional
+        branches:
+          - weight: 0.95
+            step:
+              type: Call
+              component: fast_cache
+              latency_distribution:
+                kind: Exponential
+                rate: 2.0
+          - weight: 0.05
+            step:
+              type: Sequential
+              steps:
+                - type: Call
+                  component: slow_db
+                  latency_distribution:
+                    kind: LogNormal
+                    mu: 2.5
+                    sigma: 0.6
+                - type: Loop
+                  count: 2
+                  step:
+                    type: Call
+                    component: burst_lb
+                    cpu_ms:
+          kind: Fixed
+          value: 3.0
+                    memory_allocated: "5MB"
+                    memory_deallocated: "5MB"
+
+      - type: Call
+        component: burst_lb
+        cpu_ms:
+          kind: Fixed
+          value: 2.0
+        memory_allocated: "5MB"
+        memory_deallocated: "5MB"
+
+simulator:
+  load:
+    rps: 800.0
+    duration_secs: 60
+    arrival_process: Poisson
+    ramp_up_secs: 5
+    ramp_down_secs: 10
+    request_timeout_ms: 3000
+
+  pods:
+    min_pods: 3
+    max_pods: 15
+    initial_pods: 3
+
+  hpa:
+    enabled: true
+    target_rps_per_pod: 100.0
+    scale_up_cooldown_secs: 5
+    scale_down_cooldown_secs: 30
+    scale_up_step: 3
+    scale_down_step: 2
+    evaluation_interval_secs: 5
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 3
+    report_format: [json]
+
+  warm_up_secs: 3
+  end_policy: Deadline
+  deadline_extension_ms: 2000

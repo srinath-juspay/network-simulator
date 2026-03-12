@@ -1,0 +1,143 @@
+topology:
+  components:
+    - id: app_lb
+      type: LoadBalancer
+      strategy: RoundRobin
+      targets: [app_pod_1, app_pod_2, app_pod_3, app_pod_4]
+
+    - id: app_pod_1
+      type: Pod
+      total_cpu_cores: 4.0
+      total_memory: "1GiB"
+      runtime_language: Rust
+      initial_memory_usage: "100MB"
+
+    - id: app_pod_2
+      type: Pod
+      total_cpu_cores: 4.0
+      total_memory: "1GiB"
+      runtime_language: Rust
+      initial_memory_usage: "100MB"
+
+    - id: app_pod_3
+      type: Pod
+      total_cpu_cores: 4.0
+      total_memory: "1GiB"
+      runtime_language: Rust
+      initial_memory_usage: "100MB"
+
+    - id: app_pod_4
+      type: Pod
+      total_cpu_cores: 4.0
+      total_memory: "1GiB"
+      runtime_language: Rust
+      initial_memory_usage: "100MB"
+
+    - id: primary_db
+      type: Database
+      connection_pool_size: 50
+      max_queue_depth: 200
+      queue_timeout_ms: 10000
+
+    - id: replica_db
+      type: Database
+      connection_pool_size: 100
+      max_queue_depth: 500
+      queue_timeout_ms: 10000
+
+    - id: redis_cluster
+      type: RedisCache
+      connection_pool_size: 200
+      max_queue_depth: 0
+      queue_timeout_ms: 2000
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: app_lb
+        cpu_ms:
+          kind: Fixed
+          value: 10.0
+        memory_allocated: "20MB"
+        memory_deallocated: "15MB"
+
+      - type: Parallel
+        branches:
+          - type: Sequential
+            steps:
+              - type: Call
+                component: redis_cluster
+                latency_distribution:
+                  kind: Bimodal
+                  mode1: { mean: 0.2, std_dev: 0.03, weight: 0.98 }
+                  mode2: { mean: 3.0, std_dev: 0.5, weight: 0.02 }
+
+          - type: Sequential
+            steps:
+              - type: Conditional
+                branches:
+                  - weight: 0.8
+                    step:
+                      type: Call
+                      component: replica_db
+                      latency_distribution:
+                        kind: Normal
+                        mean: 5.0
+                        std_dev: 1.0
+                  - weight: 0.2
+                    step:
+                      type: Call
+                      component: primary_db
+                      latency_distribution:
+                        kind: Normal
+                        mean: 12.0
+                        std_dev: 3.0
+
+      - type: Loop
+        count: 3
+        step:
+          type: Call
+          component: replica_db
+          latency_distribution:
+            kind: Exponential
+            rate: 0.2
+
+      - type: Call
+        component: app_lb
+        cpu_ms:
+          kind: Fixed
+          value: 8.0
+        memory_allocated: "15MB"
+        memory_deallocated: "15MB"
+
+simulator:
+  load:
+    rps: 1000.0
+    duration_secs: 90
+    arrival_process: Poisson
+    ramp_up_secs: 15
+    request_timeout_ms: 15000
+
+  pods:
+    min_pods: 4
+    max_pods: 30
+    initial_pods: 4
+
+  hpa:
+    enabled: true
+    target_cpu_utilization: 70.0
+    scale_up_cooldown_secs: 10
+    scale_down_cooldown_secs: 180
+    scale_up_step: 4
+    scale_down_step: 2
+    evaluation_interval_secs: 10
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 5
+    report_format: [json]
+
+  warm_up_secs: 10
+  end_policy: Drain

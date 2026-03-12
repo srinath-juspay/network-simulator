@@ -1,0 +1,813 @@
+---
+title: "Network Service Simulator — Requirements Specification"
+subtitle: "A pluggable, topology-aware latency and scaling simulator for distributed systems"
+author: "Srinath Gunasekaran"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    theme: cosmo
+    code-fold: true
+  pdf:
+    toc: true
+    number-sections: true
+    colorlinks: true
+---
+
+# Overview
+
+This document specifies the requirements for a **Network Service Simulator** — a tool that models the runtime behaviour of a distributed service topology under configurable load. The simulator is intended to help engineers reason about latency percentiles, pod scaling behaviour, and bottlenecks across a realistic service graph before deploying or changing production infrastructure.
+
+The simulator is decomposed into three primary input domains:
+
+1. **Topology** — the structural graph of service components and their per-component latency characteristics.
+2. **Request Behaviour** — the ordered sequence of operations a single request traverses.
+3. **Simulator Inputs** — load parameters, Kubernetes scaling configuration, and output metrics.
+
+---
+
+# Topology
+
+## Purpose
+
+The topology defines the set of infrastructure and service components that participate in request handling. Each component is modelled as a node in a directed graph, capable of introducing latency, queueing, and failure behaviour.
+
+## Supported Component Types
+
+The following first-class component types must be supported out of the box:
+
+| Component Type   | Description |
+|-----------------|-------------|
+| `LoadBalancer`  | Distributes incoming requests across downstream pods using configurable strategy. |
+| `Pod`           | A Kubernetes pod running application logic with CPU/memory resources. Subject to HPA-based scaling. |
+| `Node`          | A Kubernetes worker node hosting pods with node-level resource limits. |
+| `RedisCache`    | An in-memory cache layer with connection pool and optional queueing. |
+| `Database`      | A relational or document store with connection pool and query queueing. |
+| `ExternalService` | A third-party or downstream HTTP API with concurrency limits. |
+| `MessageQueue`  | An async queue (e.g. Kafka, SQS) with configurable queue depth. |
+
+The component model must be **extensible** — users must be able to register custom component types without modifying core simulator code.
+
+## Component Resource Specification
+
+Each component type declares **resource capacities** and **connection limits** that constrain request execution. These are static configuration parameters specified in the topology.
+
+### Pod Component
+
+Pods are the primary compute resources where application logic executes. Each pod specifies:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `node_id` | `string` | Reference to the Node component this pod is assigned to. |
+| `total_cpu_cores` | `f64` | Total CPU cores available (e.g., 2.0 = 2 cores, 0.5 = 500 millicores). |
+| `total_memory` | `string` | Total memory capacity (e.g., "512MB", "2GiB"). |
+| `runtime_language` | `enum` | Memory management model: `Rust` (explicit deallocation) or `Haskell` (garbage collected). |
+| `initial_memory_usage` | `string` | Base memory footprint at pod startup (e.g., "50MB"). |
+
+For Haskell pods, additional GC parameters:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `gc_threshold_percent` | `u8` | GC trigger threshold as percentage of total_memory (default: 75). |
+| `gc_latency_ms` | `Distribution` | GC pause time distribution (default: Uniform[5, 15] ms). |
+
+### LoadBalancer Component
+
+LoadBalancers distribute requests across downstream pods with configurable strategies:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `targets` | `[string]` | List of pod IDs to distribute traffic to. |
+| `strategy` | `enum` | Load balancing algorithm: `RoundRobin`, `LeastConnections`, `Random`, or `Weighted` (default: `RoundRobin`). |
+| `health_check_enabled` | `bool` | Whether to exclude unhealthy pods (default: `true`). |
+
+### Node Component
+
+Nodes represent Kubernetes worker machines that host pods:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `total_cpu_cores` | `f64` | Total CPU cores available on this node. |
+| `total_memory` | `string` | Total memory capacity of this node. |
+| `max_pods` | `u32` | Maximum number of pods that can be scheduled on this node. |
+
+Pods must be assigned to nodes; a pod cannot execute if its node's resources are exhausted.
+
+### I/O Components (Redis, Database, ExternalService, MessageQueue)
+
+I/O components model external services with connection and queue limits:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `connection_pool_size` | `u32` | Maximum concurrent connections allowed. |
+| `max_queue_depth` | `u32` | Maximum requests waiting for a connection (0 = fail immediately if pool exhausted). |
+| `queue_timeout_ms` | `u64` | Maximum time to wait for a connection before failing. |
+
+### Component Configuration Example
+
+```yaml
+topology:
+  components:
+    - id: app_pod
+      type: Pod
+      resources:
+        total_cpu_cores: 2.0
+        total_memory: "1GiB"
+        runtime_language: Rust
+        initial_memory_usage: "100MB"
+
+    - id: postgres
+      type: Database
+      connection_pool_size: 20
+      max_queue_depth: 100
+      queue_timeout_ms: 5000
+
+    - id: redis
+      type: RedisCache
+      connection_pool_size: 50
+      max_queue_depth: 0  # fail fast if exhausted
+
+    - id: external_api
+      type: ExternalService
+      connection_pool_size: 100
+      max_queue_depth: 500
+      queue_timeout_ms: 30000
+```
+
+---
+
+# Request Behaviour
+
+## Purpose
+
+The request behaviour specification defines how a single logical request flows through the topology — the sequence of component interactions, branching paths, parallelism, and conditional logic.
+
+## Request Flow Model
+
+A request is modelled as a **directed acyclic graph (DAG)** of operations, where each node is a reference to a topology component. Execution semantics follow these rules:
+
+- **Sequential steps** are executed one after another; their latencies are summed.
+- **Parallel steps** (fan-out) are executed concurrently; the total latency is the maximum of the parallel branches.
+- **Conditional steps** select a branch based on a configurable probability weight.
+- **Loop steps** repeat a sub-graph a fixed or sampled number of times (e.g. retry logic).
+
+## Operation Types
+
+| Operation Type  | Description |
+|----------------|-------------|
+| `Call`         | A single synchronous call to a named topology component with resource consumption. |
+| `Parallel`     | A set of child operations executed concurrently. |
+| `Sequential`   | A list of child operations executed in order. |
+| `Conditional`  | A weighted choice between alternative sub-flows. |
+| `Loop`         | Repeats a child operation N times (N may be a distribution). |
+| `Noop`         | A zero-latency placeholder, useful for branching bookkeeping. |
+
+## Resource Specification at Action Level
+
+Each `Call` operation declares its resource requirements:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `cpu_ms` | `f64` or `Distribution` | CPU milliseconds required to execute this action. |
+| `memory_allocated` | `string` | Memory allocated for this action (e.g., "10MB", "500KB"). |
+| `memory_deallocated` | `string` | Memory freed after this action completes (e.g., "8MB"). |
+
+The **net memory change** is `memory_allocated - memory_deallocated`. If this exceeds available memory on a Rust pod, the action fails. On a Haskell pod, this may trigger GC (see Memory Model).
+
+### Distribution-Based Resources
+
+CPU requirements may vary per request:
+
+```yaml
+- type: Call
+  component: app_pod
+  cpu_ms:
+    kind: Normal
+    mean: 50.0
+    std_dev: 10.0
+  memory_allocated: "10MB"
+  memory_deallocated: "8MB"
+```
+
+### I/O Latency Specification
+
+For I/O components (Database, RedisCache, ExternalService, MessageQueue), the action specifies the operation latency distribution:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `latency_distribution` | `Distribution` | Latency distribution for this I/O operation. |
+
+### Distribution Parameter Validation
+
+All distribution parameters must satisfy validation constraints. Violations are **configuration errors** rejected at parse time:
+
+| Distribution | Parameter | Constraint | Error Condition |
+|--------------|-----------|------------|-----------------|
+| `Uniform` | `min`, `max` | `max > min` | Empty/negative range |
+| `Normal` | `std_dev` | `std_dev >= 0` | Negative spread |
+| `LogNormal` | `sigma` | `sigma > 0` | Zero/negative sigma |
+| `Exponential` | `rate` | `rate > 0` | Zero/negative rate |
+| `Bimodal` | `mode1.weight + mode2.weight` | Sum = 1.0 (±1e-6) | Invalid probability |
+| `Bimodal` | `mode1.std_dev`, `mode2.std_dev` | `std_dev >= 0` | Negative spread |
+
+Special cases:
+- `Normal` with `std_dev = 0` produces deterministic value equal to `mean`.
+- `LogNormal` always produces positive values.
+- Validation occurs during configuration parsing, not at runtime.
+
+## Request Flow Configuration Format
+
+```yaml
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: lb
+
+      - type: Call
+        component: app_pod
+        cpu_ms: 25.0
+        memory_allocated: "5MB"
+        memory_deallocated: "3MB"
+
+      - type: Parallel
+        branches:
+          - type: Call
+            component: redis
+            latency_distribution:
+              kind: Bimodal
+              mode1: { mean: 0.5, std_dev: 0.1, weight: 0.85 }
+              mode2: { mean: 12.0, std_dev: 3.0, weight: 0.15 }
+          - type: Call
+            component: postgres
+            latency_distribution:
+              kind: LogNormal
+              mu: 2.0
+              sigma: 0.5
+
+      - type: Conditional
+        branches:
+          - weight: 0.7
+            step:
+              type: Noop
+          - weight: 0.3
+            step:
+              type: Call
+              component: external_api
+              latency_distribution:
+                kind: Normal
+                mean: 150.0
+                std_dev: 30.0
+```
+
+## Latency Aggregation
+
+The end-to-end latency for a single simulated request is computed by traversing the request DAG and aggregating per-component samples according to the operation semantics:
+
+- `Sequential`: `latency = sum(child latencies)`
+- `Parallel`: `latency = max(child latencies)`
+- `Conditional`: `latency = latency of the chosen branch`
+- `Loop(n)`: `latency = sum of n × child latency samples`
+
+## Loop Operation Semantics
+
+The `Loop` operation repeats a child operation multiple times with strictly sequential execution:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `count` | `u32` or `Distribution` | Number of iterations. Distribution sampled once per loop execution. |
+
+### Execution Model
+
+**Iterations are strictly sequential:**
+- Iteration N must complete before iteration N+1 begins
+- Each iteration draws **fresh samples** from all distributions in the child operation
+- The iteration count (if a distribution) is sampled **once** when the loop begins
+
+**Resource Accumulation across iterations:**
+- CPU time: Sum of all iterations' `cpu_ms`
+- Memory: Tracked incrementally; each iteration's allocation/deallocation applied sequentially
+- Latency: Sum of all iterations' latencies
+
+**Early Termination:**
+- Loop terminates immediately if any iteration fails (error propagates)
+- Loop terminates if request timeout is exceeded
+- Remaining iterations are skipped on failure
+
+Example:
+```yaml
+- type: Loop
+  count: 3
+  step:
+    type: Call
+    component: redis
+    # Each iteration gets independent latency sample
+    latency_distribution:
+      kind: Exponential
+      rate: 0.5
+```
+
+# CPU Scheduling Model
+
+## Purpose
+
+The CPU scheduler models how requests contend for CPU resources within a pod. Each pod has a fixed number of CPU cores, and requests queue when all cores are busy.
+
+## Pluggable Scheduler Interface
+
+The CPU scheduler is a **pluggable component** allowing different scheduling strategies. The interface supports event-driven simulation with cancellation and state inspection:
+
+```rust
+/// Represents a scheduled CPU job that can be cancelled or inspected.
+pub type JobId = u64;
+
+/// Status of a CPU job in the scheduler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobStatus {
+    /// Job is waiting in the queue.
+    Queued { position: usize, estimated_wait_ms: f64 },
+    /// Job is currently executing on a core.
+    Executing { core_id: u32, remaining_ms: f64 },
+    /// Job has completed.
+    Completed { total_time_ms: f64 },
+    /// Job was cancelled before completion.
+    Cancelled,
+}
+
+/// CPU scheduler interface for event-driven simulation.
+pub trait CpuScheduler: Send + Sync {
+    /// Submit a job requiring `cpu_ms` milliseconds of CPU time.
+    /// Returns a JobId for tracking and cancellation.
+    fn submit(&self, cpu_ms: f64, current_time: f64) -> JobId;
+    
+    /// Get the current status of a job. Returns None if job never existed.
+    fn job_status(&self, job_id: JobId) -> Option<JobStatus>;
+    
+    /// Cancel a job. Returns true if cancellation succeeded.
+    fn cancel(&self, job_id: JobId, current_time: f64) -> bool;
+    
+    /// Wait for job completion. Returns total time (queue + execution).
+    fn wait(&self, job_id: JobId, current_time: f64) -> Option<f64>;
+    
+    /// Number of jobs currently in the queue (not executing).
+    fn queue_depth(&self) -> usize;
+    
+    /// Number of cores currently executing jobs.
+    fn busy_cores(&self) -> u32;
+    
+    /// Total number of cores available.
+    fn total_cores(&self) -> u32;
+    
+    /// Human-readable description of the scheduling policy.
+    fn describe(&self) -> String;
+}
+```
+
+### Built-in Scheduler: Queueing Model (M/G/c)
+
+The default scheduler implements an **M/G/c queue**:
+- Multiple request arrivals (M) — memoryless (Poisson) arrivals
+- General service time distribution (G) — the `cpu_ms` from the action
+- `c` parallel servers — equal to `total_cpu_cores`
+
+When a request arrives:
+1. If any CPU core is idle, execution begins immediately.
+2. If all cores are busy, the request enters a FIFO queue.
+3. When a core becomes free, the next queued request starts.
+
+Cancellation behavior:
+- Queued jobs can be cancelled (removed from queue immediately).
+- Executing jobs cannot be preempted (cancellation returns false).
+
+### Time-Slice Scheduler
+
+Alternative preemptive scheduler with round-robin scheduling:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `time_slice_ms` | `f64` | Maximum uninterrupted execution per job (default: 10.0). |
+| `context_switch_overhead_ms` | `f64` | Cost of switching between jobs (default: 0.1). |
+| `priority_levels` | `u32` | Number of priority queues (default: 1). |
+
+Preemption rules:
+- When a job exhausts its time slice, it is preempted and moved to the back of its priority queue.
+- Context switch overhead is added to total latency for each preemption.
+- Executing jobs can be cancelled at the next time slice boundary.
+
+Configuration:
+```yaml
+simulator:
+  cpu_scheduler: 
+    type: TimeSlice
+    time_slice_ms: 5.0
+    context_switch_overhead_ms: 0.05
+    priority_levels: 3
+```
+
+---
+
+# Memory Model
+
+## Purpose
+
+The memory model simulates how pods allocate and deallocate memory during request processing, accounting for runtime-specific behavior (Rust's explicit deallocation vs. Haskell's garbage collection).
+
+## Memory Accounting
+
+Each pod tracks:
+- `total_memory`: Maximum capacity from topology specification
+- `current_usage`: Currently allocated memory
+- `peak_usage`: Maximum observed usage (for reporting)
+
+## Runtime-Specific Behavior
+
+### Rust (Explicit Deallocation)
+
+For pods with `runtime_language: Rust`:
+- Memory is allocated when an action begins (`memory_allocated`)
+- Memory is freed when the action completes (`memory_deallocated`)
+- If `memory_allocated` would exceed `total_memory`, the request **fails immediately** with an OOM error
+- No automatic memory reclamation — programmers must ensure `memory_deallocated` balances allocations over the request lifecycle
+
+### Haskell (Garbage Collection)
+
+For pods with `runtime_language: Haskell`:
+- Memory is allocated when an action begins
+- Memory is marked for collection when the action completes
+- GC runs periodically based on allocation pressure:
+  - Triggered when `current_usage > gc_threshold` (default: 75% of `total_memory`)
+  - GC latency is modelled as a distribution (default: 5-15ms pause)
+  - During GC, all request processing on that pod pauses
+- If GC cannot free enough memory and allocation would exceed `total_memory`, the request fails
+
+## Memory Deallocation Validation
+
+The following invariants must be enforced by the simulator:
+
+1. **Per-action invariant:** `memory_deallocated ≤ memory_allocated`
+   - A single action cannot free more memory than it allocated
+   - Violation: Configuration error (reject at parse time)
+
+2. **Global invariant:** `current_usage - memory_deallocated ≥ initial_memory_usage`
+   - Cannot deallocate below pod baseline memory
+   - Violation: Clamp to `initial_memory_usage` and warn
+
+3. **Net memory tracking formula:**
+   ```
+   current_usage = max(initial_memory_usage, 
+                       current_usage + memory_allocated - memory_deallocated)
+   ```
+
+## Parallel Branch Memory Semantics
+
+Parallel branches within the same pod share the pod's memory pool:
+
+- **Allocation ordering:** Branches are processed in definition order for memory allocation
+- **Failure handling:** If any branch would exceed memory capacity, that branch fails and the entire Parallel operation is cancelled
+- **Peak memory calculation:** Peak = sum of `memory_allocated` across all branches (worst-case concurrent usage)
+
+## GC Configuration (Haskell Pods)
+
+```yaml
+- id: haskell_pod
+  type: Pod
+  resources:
+    total_cpu_cores: 2.0
+    total_memory: "1GiB"
+    runtime_language: Haskell
+    gc_threshold_percent: 70
+    gc_latency_ms:
+      kind: Uniform
+      min: 5.0
+      max: 15.0
+```
+
+# Error Handling and Propagation
+
+## Error Types
+
+The simulator defines the following error codes:
+
+| Error Code | Description |
+|------------|-------------|
+| `OOM` | Memory allocation exceeded pod capacity |
+| `QUEUE_FULL` | I/O component queue depth exceeded |
+| `CONNECTION_TIMEOUT` | Waited too long for connection from pool |
+| `REQUEST_TIMEOUT` | Total request duration exceeded `request_timeout_ms` |
+| `NODE_RESOURCE_EXHAUSTED` | Node CPU/memory limits reached |
+
+## Error Propagation Rules
+
+Errors propagate through the request DAG according to operation type:
+
+- **Sequential**: If operation N fails, operations N+1, N+2, ... are skipped. The request fails with the error from operation N.
+
+- **Parallel**: If any branch fails, all other branches are immediately cancelled. The request fails with the error from the first failing branch. Latency = time until first failure detection.
+
+- **Conditional**: Failure propagates from the chosen branch only.
+
+- **Loop**: If iteration K fails, remaining iterations are skipped. The request fails with iteration K's error.
+
+## Timeout Semantics
+
+Timeout checking occurs:
+- Before each operation begins (including queue wait time)
+- Continuously during long-running operations
+
+If timeout occurs:
+1. Current operation is aborted
+2. In-flight I/O operations are cancelled (if possible)
+3. Request fails with `REQUEST_TIMEOUT` error
+4. Partial results are discarded
+
+---
+
+# Simulator Inputs and Execution
+
+## Purpose
+
+The simulator inputs specify the load profile, Kubernetes scaling configuration, and output requirements. Given these inputs, the simulator produces statistical summaries of end-to-end latency and pod scaling behaviour.
+
+## Load Profile
+
+| Parameter         | Type     | Description |
+|------------------|----------|-------------|
+| `rps`            | `f64`    | Target mean requests per second. |
+| `duration_secs`  | `u64`    | Total simulation wall-clock duration (simulated time). |
+| `arrival_process`| `enum`   | Arrival distribution: `Poisson` (default), `Uniform`, or `Custom(plugin)`. |
+| `ramp_up_secs`   | `u64`    | Optional: linearly ramp from 0 to `rps` over this many seconds. |
+| `ramp_down_secs` | `u64`    | Optional: linearly ramp from `rps` to 0 over this many seconds. |
+| `request_timeout_ms` | `u64` | Maximum time a request may take before being considered failed. Default: 30000. |
+| `per_operation_timeout_ms` | `u64` | Optional: timeout per Call operation. Overrides request_timeout_ms for fine-grained control. |
+
+The **Poisson arrival process** is the default, as it accurately models memoryless independent request arrivals. The inter-arrival time between consecutive requests is sampled from `Exponential(rate = rps)`.
+
+## Simulation Lifecycle
+
+### Warm-Up Period
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `warm_up_secs` | `u64` | Duration to process requests without recording metrics. Default: 0. |
+
+Behavior:
+1. Requests during `[0, warm_up_secs)` are executed normally.
+2. HPA scaling decisions occur during warm-up.
+3. **No metrics are recorded** — latency, errors, and resource utilization from warm-up are discarded.
+4. At `time = warm_up_secs`, all metrics counters reset to zero.
+
+### Simulation End Behavior
+
+When simulation reaches `duration_secs` (measured from end of warm-up):
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `end_policy` | `enum` | `Drain` | How to handle in-flight requests at simulation end. |
+
+**Policy: `Drain` (default)**
+1. Stop accepting new requests at `duration_secs`.
+2. Allow all in-flight requests to complete (up to `request_timeout_ms`).
+3. Record metrics for all drained requests.
+
+**Policy: `Immediate`**
+1. At `duration_secs`, abort all in-flight requests immediately.
+2. Do not count aborted requests in metrics.
+
+**Policy: `Deadline`**
+1. Stop accepting new requests at `duration_secs`.
+2. In-flight requests get a hard deadline of `duration_secs + deadline_extension_ms`.
+3. Requests completing after deadline are marked as `REQUEST_TIMEOUT`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `deadline_extension_ms` | `u64` | 5000 | Extra time for `Deadline` policy. |
+
+## Kubernetes Pod Scaling
+
+### Static Configuration
+
+| Parameter         | Type       | Description |
+|------------------|------------|-------------|
+| `min_pods`       | `u32`      | Minimum number of running pods. |
+| `max_pods`       | `u32`      | Maximum number of running pods. |
+| `initial_pods`   | `u32`      | Pod count at simulation start. |
+
+### Horizontal Pod Autoscaler (HPA)
+
+The HPA model is an optional pluggable scaling policy. The built-in HPA implementation follows the Kubernetes HPA algorithm with guardrails:
+
+### HPA Formula with Guardrails
+
+```rust
+fn desired_pods(
+    current_pods: u32,
+    current_metric: f64,
+    target_metric: f64,
+    config: &HpaConfig,
+) -> u32 {
+    // Guard: prevent division by zero
+    if target_metric <= 0.0 {
+        return current_pods; // No change
+    }
+    
+    // Guard: zero metric means scale to minimum
+    if current_metric <= 0.0 {
+        return config.min_pods;
+    }
+    
+    let ratio = current_metric / target_metric;
+    let raw_desired = (current_pods as f64 * ratio).ceil() as u32;
+    
+    // Apply hysteresis: only scale if change exceeds 10% tolerance
+    let tolerance = 0.1;
+    if (raw_desired as f64 / current_pods as f64 - 1.0).abs() < tolerance {
+        return current_pods; // Within tolerance, no change
+    }
+    
+    // Clamp to bounds and apply step limits
+    raw_desired.clamp(config.min_pods, config.max_pods)
+}
+```
+
+| Parameter                   | Type     | Description |
+|----------------------------|----------|-------------|
+| `enabled`                  | `bool`   | Whether HPA is active. |
+| `target_cpu_utilization`   | `f64`    | Target CPU utilisation percentage (0–100). Must be > 0. |
+| `target_rps_per_pod`       | `f64`    | Alternative: target RPS per pod. Must be > 0. |
+| `scale_up_cooldown_secs`   | `u64`    | Minimum time between scale-up events. Default: 15s. |
+| `scale_down_cooldown_secs` | `u64`    | Minimum time between scale-down events. Default: 300s. |
+| `scale_up_step`            | `u32`    | Maximum pods added per scale-up event. |
+| `scale_down_step`          | `u32`    | Maximum pods removed per scale-down event. |
+| `evaluation_interval_secs` | `u64`    | How often HPA evaluates metrics. Default: 15s. |
+| `metric_window_secs`       | `u64`    | Time window for averaging metrics. Default: 60s. |
+
+Custom autoscalers (e.g. KEDA, VPA, custom metrics) are supported via the `ScalingPolicy` trait:
+
+```
+trait ScalingPolicy: Send + Sync {
+    fn desired_pods(
+        &self,
+        current_pods: u32,
+        metrics: &SimulatorMetrics,
+        config: &ScalingConfig,
+    ) -> u32;
+}
+```
+
+## Simulator Configuration Format
+
+```yaml
+simulator:
+  load:
+    rps: 500.0
+    duration_secs: 300
+    arrival_process: Poisson
+    ramp_up_secs: 30
+
+  pods:
+    min_pods: 2
+    max_pods: 50
+    initial_pods: 5
+
+  hpa:
+    enabled: true
+    target_rps_per_pod: 100.0
+    scale_up_cooldown_secs: 15
+    scale_down_cooldown_secs: 300
+    scale_up_step: 5
+    scale_down_step: 2
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 10
+    report_format: [json, csv, html]
+```
+
+---
+
+# Output Metrics
+
+## Per-Run Summary
+
+The simulator produces the following aggregate statistics at the end of each run:
+
+| Metric                   | Description |
+|--------------------------|-------------|
+| `total_requests`         | Total number of simulated requests. |
+| `successful_requests`    | Requests that completed without timeout. |
+| `error_rate`             | Fraction of requests exceeding timeout or failing. |
+| `tp50_ms`               | Median end-to-end latency. |
+| `tp90_ms`               | 90th percentile end-to-end latency. |
+| `tp95_ms`               | 95th percentile end-to-end latency. |
+| `tp99_ms`               | 99th percentile end-to-end latency. |
+| `tp999_ms`              | 99.9th percentile end-to-end latency. |
+| `mean_latency_ms`       | Mean end-to-end latency. |
+| `max_latency_ms`        | Maximum observed latency. |
+| `min_pods_observed`     | Minimum pod count during simulation. |
+| `max_pods_observed`     | Maximum pod count during simulation. |
+| `mean_pods`             | Time-weighted mean pod count. |
+| `scale_up_events`       | Number of HPA scale-up events triggered. |
+| `scale_down_events`     | Number of HPA scale-down events triggered. |
+
+## Per-Component Breakdown
+
+For each topology component, the simulator also reports:
+
+- Mean, p50, p90, p99 latency contribution.
+- Total call count.
+- Fraction of end-to-end latency attributable to this component (critical path analysis).
+
+### Pod Resource Metrics
+
+For each pod component:
+
+| Metric | Description |
+|--------|-------------|
+| `cpu_utilization_percent` | Average CPU utilization (0-100%) over the simulation. |
+| `peak_cpu_utilization_percent` | Maximum observed CPU utilization. |
+| `memory_utilization_percent` | Average memory utilization (0-100%). |
+| `peak_memory_usage` | Maximum observed memory consumption. |
+| `oom_events` | Number of out-of-memory failures. |
+| `gc_events` | Number of garbage collection pauses (Haskell pods only). |
+| `total_gc_pause_ms` | Total time spent in GC (Haskell pods only). |
+
+### I/O Component Metrics
+
+For I/O components (Database, Redis, ExternalService, MessageQueue):
+
+| Metric | Description |
+|--------|-------------|
+| `connection_pool_utilization` | Average connections in use / pool size. |
+| `peak_connections_used` | Maximum concurrent connections observed. |
+| `queue_wait_p50_ms` | Median time waiting for a connection. |
+| `queue_wait_p99_ms` | 99th percentile connection wait time. |
+| `queue_full_events` | Number of requests rejected due to queue exhaustion. |
+
+## Time Series Output
+
+When `time_series_resolution_secs` is set, the simulator emits a rolling time series of:
+
+- Instantaneous RPS and active pods.
+- Rolling p50/p90/p99 latency over the window.
+- Per-pod CPU and memory utilization.
+- Connection pool utilization per I/O component.
+- Queue depth per component.
+
+---
+
+# Non-Functional Requirements
+
+## Performance
+
+- The simulator must be able to simulate **at least 1,000,000 requests** in under 30 seconds on a modern laptop (single-threaded baseline; parallelism is a stretch goal).
+- Memory usage must remain bounded regardless of simulation duration; streaming aggregation (e.g. HDR histogram or t-digest) must be used for percentile computation rather than storing all raw latency values.
+
+## Reproducibility
+
+- Every simulation run must accept an optional **random seed** to enable fully deterministic replay.
+- The seed, software version, and full configuration must be embedded in output reports.
+
+## Extensibility
+
+- All three major extension points (distribution plugins, component types, scaling policies) must be implementable as **separate crates / modules** with no changes to the core simulator.
+
+## Observability
+
+- The simulator must emit structured logs (JSON) at configurable verbosity levels.
+- A `--dry-run` mode must validate configuration and report any errors without executing the simulation.
+
+## Configuration
+
+- All inputs must be expressible as **YAML or JSON files**.
+- CLI flags must allow overriding any top-level scalar configuration value (e.g. `--rps 1000`, `--duration 60`).
+- Multiple topology and request-flow files may be composed via an **include** mechanism.
+
+---
+
+# Glossary
+
+| Term       | Definition |
+|-----------|------------|
+| RCH       | Runtime Characteristics Handler — the per-component latency sampler. |
+| HPA       | Horizontal Pod Autoscaler — the Kubernetes mechanism for scaling pod count based on metrics. |
+| tp50/p50  | The 50th percentile (median) latency. |
+| tp99/p99  | The 99th percentile latency — a common SLO target. |
+| DAG       | Directed Acyclic Graph — the data structure used to model request flows. |
+| RPS       | Requests Per Second — the throughput parameter of the load profile. |
+| Bimodal   | A distribution with two distinct modes, used to model cache hit/miss or fast/slow paths. |
+| OOM       | Out of Memory — error when allocation exceeds pod capacity. |
+| GC        | Garbage Collection — automatic memory reclamation in Haskell pods. |
+| M/G/c     | Queueing model notation: Markov arrivals, General service time, c servers. |
+| Connection Pool | Set of reusable connections to an I/O component (e.g., database). |
+| Queue Depth | Number of requests waiting for a connection from the pool. |
+| Warm-up   | Initial simulation period where metrics are not recorded. |
+| Ramp-up   | Gradual increase in RPS from 0 to target over time. |
+| Ramp-down | Gradual decrease in RPS from target to 0 over time. |
+| Critical Path | The sequence of operations that determines total request latency. |
+
+---
+
+*Document version: 0.1.0 — Initial specification draft.*

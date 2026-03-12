@@ -1,0 +1,98 @@
+topology:
+  components:
+    - id: haskell_lb
+      type: LoadBalancer
+      strategy: RoundRobin
+      targets: [haskell_pod_1, haskell_pod_2]
+
+    - id: haskell_pod_1
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Haskell
+      initial_memory_usage: "100MB"
+      gc_threshold_percent: 75
+      gc_latency_ms:
+        kind: Uniform
+        min: 5.0
+        max: 15.0
+
+    - id: haskell_pod_2
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Haskell
+      initial_memory_usage: "100MB"
+      gc_threshold_percent: 75
+      gc_latency_ms:
+        kind: Uniform
+        min: 5.0
+        max: 15.0
+
+    - id: redis_cache
+      type: RedisCache
+      connection_pool_size: 50
+      max_queue_depth: 100
+      queue_timeout_ms: 5000
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: haskell_lb
+        cpu_ms:
+          kind: Normal
+          mean: 30.0
+          std_dev: 5.0
+        memory_allocated: "40MB"
+        memory_deallocated: "10MB"
+
+      - type: Call
+        component: redis_cache
+        latency_distribution:
+          kind: Bimodal
+          mode1: { mean: 0.5, std_dev: 0.1, weight: 0.9 }
+          mode2: { mean: 8.0, std_dev: 2.0, weight: 0.1 }
+
+      - type: Loop
+        count:
+          kind: Uniform
+          min: 2.0
+          max: 5.0
+        step:
+          type: Call
+          component: haskell_lb
+          cpu_ms:
+            kind: Normal
+            mean: 10.0
+            std_dev: 2.0
+          memory_allocated: "15MB"
+          memory_deallocated: "5MB"
+
+simulator:
+  load:
+    rps: 150.0
+    duration_secs: 45
+    arrival_process: Poisson
+    request_timeout_ms: 8000
+
+  pods:
+    min_pods: 2
+    max_pods: 8
+    initial_pods: 2
+
+  hpa:
+    enabled: true
+    target_cpu_utilization: 60.0
+    scale_up_cooldown_secs: 10
+    scale_down_cooldown_secs: 60
+    evaluation_interval_secs: 10
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 5
+    report_format: [json]
+
+  warm_up_secs: 5
+  end_policy: Drain

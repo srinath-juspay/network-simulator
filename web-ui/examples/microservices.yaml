@@ -1,0 +1,188 @@
+topology:
+  components:
+    - id: gateway_lb
+      type: LoadBalancer
+      strategy: RoundRobin
+      targets: [gateway_1, gateway_2, gateway_3]
+
+    - id: gateway_1
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "30MB"
+
+    - id: gateway_2
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "30MB"
+
+    - id: gateway_3
+      type: Pod
+      total_cpu_cores: 1.0
+      total_memory: "256MB"
+      runtime_language: Rust
+      initial_memory_usage: "30MB"
+
+    - id: user_service_lb
+      type: LoadBalancer
+      strategy: LeastConnections
+      targets: [user_svc_1, user_svc_2]
+
+    - id: user_svc_1
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Rust
+      initial_memory_usage: "50MB"
+
+    - id: user_svc_2
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Rust
+      initial_memory_usage: "50MB"
+
+    - id: order_service_lb
+      type: LoadBalancer
+      strategy: RoundRobin
+      targets: [order_svc_1]
+
+    - id: order_svc_1
+      type: Pod
+      total_cpu_cores: 1.5
+      total_memory: "384MB"
+      runtime_language: Rust
+      initial_memory_usage: "40MB"
+
+    - id: redis_cache
+      type: RedisCache
+      connection_pool_size: 100
+      max_queue_depth: 200
+      queue_timeout_ms: 3000
+
+    - id: postgres_users
+      type: Database
+      connection_pool_size: 30
+      max_queue_depth: 100
+      queue_timeout_ms: 8000
+
+    - id: postgres_orders
+      type: Database
+      connection_pool_size: 20
+      max_queue_depth: 50
+      queue_timeout_ms: 8000
+
+    - id: payment_gateway
+      type: ExternalService
+      connection_pool_size: 50
+      max_queue_depth: 100
+      queue_timeout_ms: 15000
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: gateway_lb
+        cpu_ms:
+          kind: Fixed
+          value: 2.0
+        memory_allocated: "5MB"
+        memory_deallocated: "3MB"
+
+      - type: Parallel
+        branches:
+          - type: Sequential
+            steps:
+              - type: Call
+                component: user_service_lb
+                cpu_ms:
+                  kind: Fixed
+                  value: 15.0
+                memory_allocated: "20MB"
+                memory_deallocated: "15MB"
+              - type: Call
+                component: postgres_users
+                latency_distribution:
+                  kind: Normal
+                  mean: 8.0
+                  std_dev: 2.0
+
+          - type: Sequential
+            steps:
+              - type: Call
+                component: redis_cache
+                latency_distribution:
+                  kind: Bimodal
+                  mode1: { mean: 0.3, std_dev: 0.05, weight: 0.95 }
+                  mode2: { mean: 5.0, std_dev: 1.0, weight: 0.05 }
+
+      - type: Call
+        component: order_service_lb
+        cpu_ms:
+          kind: Fixed
+          value: 10.0
+        memory_allocated: "15MB"
+        memory_deallocated: "12MB"
+
+      - type: Call
+        component: postgres_orders
+        latency_distribution:
+          kind: LogNormal
+          mu: 1.8
+          sigma: 0.4
+
+      - type: Conditional
+        branches:
+          - weight: 0.7
+            step:
+              type: Noop
+          - weight: 0.3
+            step:
+              type: Call
+              component: payment_gateway
+              latency_distribution:
+                kind: Normal
+                mean: 120.0
+                std_dev: 30.0
+
+      - type: Call
+        component: gateway_lb
+        cpu_ms:
+          kind: Fixed
+          value: 1.0
+        memory_allocated: "3MB"
+        memory_deallocated: "3MB"
+
+simulator:
+  load:
+    rps: 500.0
+    duration_secs: 120
+    arrival_process: Poisson
+    ramp_up_secs: 20
+    request_timeout_ms: 10000
+
+  pods:
+    min_pods: 4
+    max_pods: 20
+    initial_pods: 4
+
+  hpa:
+    enabled: true
+    target_rps_per_pod: 50.0
+    scale_up_cooldown_secs: 15
+    scale_down_cooldown_secs: 120
+    scale_up_step: 3
+    scale_down_step: 1
+    evaluation_interval_secs: 15
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 10
+    report_format: [json, csv]
+
+  warm_up_secs: 10
+  end_policy: Drain

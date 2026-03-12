@@ -1,0 +1,107 @@
+topology:
+  components:
+    - id: api_lb
+      type: LoadBalancer
+      strategy: RoundRobin
+      targets: [api_pod_1, api_pod_2]
+      health_check_enabled: true
+
+    - id: api_pod_1
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Rust
+      initial_memory_usage: "50MB"
+
+    - id: api_pod_2
+      type: Pod
+      total_cpu_cores: 2.0
+      total_memory: "512MB"
+      runtime_language: Rust
+      initial_memory_usage: "50MB"
+
+    - id: redis_cache
+      type: RedisCache
+      connection_pool_size: 50
+      max_queue_depth: 100
+      queue_timeout_ms: 5000
+
+    - id: postgres_db
+      type: Database
+      connection_pool_size: 20
+      max_queue_depth: 50
+      queue_timeout_ms: 10000
+
+request_flow:
+  root:
+    type: Sequential
+    steps:
+      - type: Call
+        component: api_lb
+        cpu_ms:
+          kind: Fixed
+          value: 5.0
+        memory_allocated: "10MB"
+        memory_deallocated: "8MB"
+
+      - type: Conditional
+        branches:
+          - weight: 0.85
+            step:
+              type: Call
+              component: redis_cache
+              latency_distribution:
+                kind: Bimodal
+                mode1: { mean: 0.5, std_dev: 0.1, weight: 0.9 }
+                mode2: { mean: 8.0, std_dev: 2.0, weight: 0.1 }
+          - weight: 0.15
+            step:
+              type: Sequential
+              steps:
+                - type: Call
+                  component: postgres_db
+                  latency_distribution:
+                    kind: LogNormal
+                    mu: 2.0
+                    sigma: 0.5
+                - type: Call
+                  component: redis_cache
+                  latency_distribution:
+                    kind: Fixed
+                    value: 0.5
+
+      - type: Call
+        component: api_lb
+        cpu_ms:
+          kind: Fixed
+          value: 3.0
+        memory_allocated: "5MB"
+        memory_deallocated: "5MB"
+
+simulator:
+  load:
+    rps: 200.0
+    duration_secs: 60
+    arrival_process: Poisson
+    ramp_up_secs: 10
+    request_timeout_ms: 5000
+
+  pods:
+    min_pods: 2
+    max_pods: 10
+    initial_pods: 2
+
+  hpa:
+    enabled: true
+    target_rps_per_pod: 80.0
+    scale_up_cooldown_secs: 10
+    scale_down_cooldown_secs: 60
+    evaluation_interval_secs: 10
+
+  output:
+    percentiles: [50, 90, 95, 99, 99.9]
+    time_series_resolution_secs: 5
+    report_format: [json]
+
+  warm_up_secs: 5
+  end_policy: Drain
