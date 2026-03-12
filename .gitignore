@@ -1,0 +1,34 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# Node.js
+node_modules/
+web-ui/temp/
+web-ui/*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+
+# Build outputs
+*.o
+*.a
+*.so
+*.dll
+*.exe
+
+# Test outputs
+test-output/
+coverage/
